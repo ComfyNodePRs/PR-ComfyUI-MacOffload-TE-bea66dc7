@@ -237,6 +237,25 @@ python server.py --max-models 1 --idle-timeout 300
 
 ---
 
+### 3. `Remote Model Manager ⚡`
+- **Class Identifier**: `MACOFFLOAD_RemoteModelManager`
+- **Category**: `⚡ MacOffload/Management`
+- **Description**: Independent visual management dashboard and control center for remote Mac models resident in Apple Silicon Unified Memory.
+- **Features**:
+  - **Live Discovery**: Discovers and lists all available encoder models located on the Mac server's storage.
+  - **Real-Time Memory Pool Status**: Displays current Unified Memory capacity and active resident models (`📊 Memory Pool: X/Y Loaded`).
+  - **Three-Column Card Layout**:
+    - **Status Column**: Aligned status indicators (`🟢 LOADED` / `⚪ INACTIVE`).
+    - **Model Column**: Clean, left-aligned model folder names with automatic width adaptation.
+    - **Action Column**: Dedicated color-coded capsule buttons (`[ ⚡ Load ]` in tech blue, `[ 🗑️ Unload ]` in coral red).
+  - **Individual Load / Unload Control**:
+    - Click `[ ⚡ Load ]` to preload any model directly into Mac Unified Memory without running a prompt generation pass.
+    - Click `[ 🗑️ Unload ]` to evict a specific model and purge its Metal memory allocations.
+  - **LRU Auto-Eviction Protection**: Fully harmonized with the server's `--max-models` flag. When the pool reaches capacity, the least recently used model is automatically evicted before loading the requested model, ensuring zero MPS OOM crashes.
+  - **Global Memory Flush**: Bottom `[ 🧹 Unload All Models ]` button instantly flushes all resident models from Apple Silicon memory.
+
+---
+
 ## 7. Server REST API Reference
 
 ### List Available Models
@@ -257,7 +276,8 @@ python server.py --max-models 1 --idle-timeout 300
       "flux2-klein-4b-uncensored-text-encoder": "flux_klein",
       "flux2-klein-9b-uncensored-text-encoder": "flux_klein"
     },
-    "resident_models": ["Qwen3-VL-4b-Heretic"]
+    "resident_models": ["Qwen3-VL-4b-Heretic"],
+    "max_models": 1
   }
   ```
 
@@ -277,6 +297,23 @@ python server.py --max-models 1 --idle-timeout 300
       "flux2-klein-9b-uncensored-text-encoder",
       "Qwen-Image-2.1-Text-Encoder-Heretic"
     ]
+  }
+  ```
+
+### Manual Model Pre-loading
+- **Endpoint**: `POST /v1/load`
+- **Description**: Preloads a specified model into Apple Silicon Unified Memory without running an encode request. Automatically triggers LRU eviction if memory capacity reaches `--max-models`.
+- **Body (JSON)**:
+  ```json
+  {"model_name": "flux2-klein-9b-uncensored-text-encoder"}
+  ```
+- **Response**:
+  ```json
+  {
+    "status": "ok",
+    "loaded_model": "flux2-klein-9b-uncensored-text-encoder",
+    "resident_models": ["flux2-klein-9b-uncensored-text-encoder"],
+    "max_models": 1
   }
   ```
 
