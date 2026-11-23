@@ -202,6 +202,7 @@ async def list_models():
             "models": models,
             "model_types": model_types,
             "resident_models": list(model_manager.pool.keys()),
+            "max_models": model_manager.max_models,
         }
     )
 
@@ -297,6 +298,34 @@ async def encode_dynamic(model_name: str, request: Request):
         else:
             clean_detail = f"Server execution error ({err_type}) during encoding. Please inspect host console logs."
         raise HTTPException(status_code=500, detail=clean_detail)
+
+
+@app.post("/v1/load")
+async def manual_load(request: Request):
+    """
+    Manual pre-loading API. Accepts JSON body: {"model_name": "flux2-klein-9b-uncensored-text-encoder"}.
+    Preloads the model into MPS memory without running an encode request.
+    Automatically handles LRU eviction if memory capacity reaches max_models.
+    """
+    data = await request.json()
+    raw_name = data.get("model_name")
+    if not raw_name:
+        raise HTTPException(status_code=400, detail="model_name is required")
+    model_name = os.path.basename(str(raw_name).strip())
+
+    try:
+        await model_manager.get_encoder(model_name)
+    except ValueError as ve:
+        raise HTTPException(status_code=404, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+    return {
+        "status": "ok",
+        "loaded_model": model_name,
+        "resident_models": list(model_manager.pool.keys()),
+        "max_models": model_manager.max_models,
+    }
 
 
 @app.post("/v1/unload")

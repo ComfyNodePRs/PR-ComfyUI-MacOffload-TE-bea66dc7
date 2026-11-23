@@ -8,6 +8,7 @@ import traceback
 NODE_MODULES = [
     "node_flux_klein",
     "node_qwen_image",
+    "node_manager",
 ]
 
 NODE_CLASS_MAPPINGS = {}

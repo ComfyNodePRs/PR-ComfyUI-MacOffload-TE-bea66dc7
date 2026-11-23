@@ -274,12 +274,353 @@ function installActionButtons(node) {
     });
 }
 
+function isModelManagerNode(node) {
+    const cls = getNodeClass(node);
+    return cls === "MACOFFLOAD_RemoteModelManager" || cls.includes("RemoteModelManager");
+}
+
+function drawRoundRect(ctx, x, y, w, h, r) {
+    if (ctx.roundRect) {
+        ctx.beginPath();
+        ctx.roundRect(x, y, w, h, r);
+    } else {
+        ctx.beginPath();
+        ctx.moveTo(x + r, y);
+        ctx.arcTo(x + w, y, x + w, y + h, r);
+        ctx.arcTo(x + w, y + h, x, y + h, r);
+        ctx.arcTo(x, y + h, x, y, r);
+        ctx.arcTo(x, y, x + w, y, r);
+        ctx.closePath();
+    }
+}
+
+function installModelManagerWidgets(node) {
+    node._dynamicUnloadWidgets = node._dynamicUnloadWidgets || [];
+
+    async function refreshResidentModels() {
+        try {
+            const res = await fetch("/macoffload/models");
+            if (!res.ok) {
+                const errData = await res.json().catch(() => null);
+                throw new Error(errData?.error || `HTTP ${res.status}: ${res.statusText}`);
+            }
+            const data = await res.json();
+            const allModels = data.models || [];
+            const resident = data.resident_models || [];
+            const maxModels = data.max_models || 1;
+
+            // Remove previous dynamic widgets
+            if (node._dynamicUnloadWidgets?.length) {
+                for (const w of node._dynamicUnloadWidgets) {
+                    const idx = node.widgets?.indexOf(w);
+                    if (idx !== -1 && idx !== undefined) {
+                        node.widgets.splice(idx, 1);
+                    }
+                }
+                node._dynamicUnloadWidgets = [];
+            }
+
+            // Pool capacity status header bar
+            const statusWidget = node.addWidget(
+                "button",
+                `Memory Pool: ${resident.length}/${maxModels}`,
+                null,
+                () => {}
+            );
+            statusWidget.draw = function (ctx, n, widget_width, y, H) {
+                const margin = 15;
+                const w = n.size[0] - margin * 2;
+                const h = H || 22;
+
+                ctx.save();
+                ctx.fillStyle = "rgba(32, 38, 48, 0.7)";
+                drawRoundRect(ctx, margin, y, w, h, 4);
+                ctx.fill();
+                ctx.strokeStyle = "rgba(255, 255, 255, 0.1)";
+                ctx.lineWidth = 1;
+                ctx.stroke();
+
+                // Capacity text (left)
+                ctx.fillStyle = "#9fb3c8";
+                ctx.font = "bold 11px system-ui, sans-serif";
+                ctx.textAlign = "left";
+                ctx.textBaseline = "middle";
+                ctx.fillText(`📊 Memory Pool: ${resident.length} / ${maxModels} Loaded`, margin + 12, y + h / 2);
+
+                // Auto-evict pill (right)
+                ctx.fillStyle = "#8395a7";
+                ctx.font = "italic 10px system-ui, sans-serif";
+                ctx.textAlign = "right";
+                ctx.fillText("LRU Auto-Evict Protected", margin + w - 12, y + h / 2);
+                ctx.restore();
+            };
+            node._dynamicUnloadWidgets.push(statusWidget);
+
+            if (allModels.length === 0) {
+                const emptyWidget = node.addWidget(
+                    "button",
+                    "⚠️ No models found in Mac models directory",
+                    null,
+                    () => {}
+                );
+                node._dynamicUnloadWidgets.push(emptyWidget);
+            } else {
+                for (const modelName of allModels) {
+                    const isLoaded = resident.includes(modelName);
+                    let isActing = false;
+                    let actionText = "";
+
+                    const btn = node.addWidget(
+                        "button",
+                        modelName,
+                        null,
+                        async function () {
+                            if (isActing) return;
+
+                            if (isLoaded) {
+                                isActing = true;
+                                actionText = "Unloading...";
+                                node.setDirtyCanvas?.(true, true);
+
+                                try {
+                                    const unloadRes = await fetch("/macoffload/unload", {
+                                        method: "POST",
+                                        headers: { "Content-Type": "application/json" },
+                                        body: JSON.stringify({ model_name: modelName }),
+                                    });
+                                    if (!unloadRes.ok) {
+                                        const errBody = await unloadRes.json().catch(() => null);
+                                        throw new Error(errBody?.error || `HTTP ${unloadRes.status}`);
+                                    }
+                                    if (app.extensionManager?.toast?.add) {
+                                        app.extensionManager.toast.add({
+                                            severity: "info",
+                                            summary: "MacOffload",
+                                            detail: `Unloaded '${modelName}' from Mac memory`,
+                                            life: 3000,
+                                        });
+                                    }
+                                } catch (err) {
+                                    alert(`Failed to unload model '${modelName}':\n${err.message}`);
+                                } finally {
+                                    await refreshResidentModels();
+                                }
+                            } else {
+                                isActing = true;
+                                actionText = "Loading...";
+                                node.setDirtyCanvas?.(true, true);
+
+                                try {
+                                    const loadRes = await fetch("/macoffload/load", {
+                                        method: "POST",
+                                        headers: { "Content-Type": "application/json" },
+                                        body: JSON.stringify({ model_name: modelName }),
+                                    });
+                                    if (!loadRes.ok) {
+                                        const errBody = await loadRes.json().catch(() => null);
+                                        throw new Error(errBody?.error || `HTTP ${loadRes.status}`);
+                                    }
+                                    if (app.extensionManager?.toast?.add) {
+                                        app.extensionManager.toast.add({
+                                            severity: "success",
+                                            summary: "MacOffload",
+                                            detail: `Preloaded '${modelName}' into Mac memory`,
+                                            life: 3000,
+                                        });
+                                    }
+                                } catch (err) {
+                                    alert(`Failed to load model '${modelName}':\n${err.message}`);
+                                } finally {
+                                    await refreshResidentModels();
+                                }
+                            }
+                        }
+                    );
+
+                    // Custom Three-Column Row Card Renderer
+                    btn.draw = function (ctx, n, widget_width, y, H) {
+                        const margin = 15;
+                        const w = n.size[0] - margin * 2;
+                        const h = H || 26;
+
+                        ctx.save();
+
+                        // 1. Card Container Background
+                        if (isLoaded) {
+                            ctx.fillStyle = "rgba(20, 42, 28, 0.65)";
+                            drawRoundRect(ctx, margin, y, w, h, 4);
+                            ctx.fill();
+                            ctx.strokeStyle = "rgba(46, 204, 113, 0.45)";
+                            ctx.lineWidth = 1;
+                            ctx.stroke();
+                        } else {
+                            ctx.fillStyle = "rgba(26, 30, 36, 0.55)";
+                            drawRoundRect(ctx, margin, y, w, h, 4);
+                            ctx.fill();
+                            ctx.strokeStyle = "rgba(255, 255, 255, 0.08)";
+                            ctx.lineWidth = 1;
+                            ctx.stroke();
+                        }
+
+                        // 2. Column 1: Status Indicator Badge (fixed at left)
+                        const dotX = margin + 14;
+                        const dotY = y + h / 2;
+                        ctx.beginPath();
+                        ctx.arc(dotX, dotY, 4, 0, Math.PI * 2);
+                        ctx.fillStyle = isLoaded ? "#2ecc71" : "#7f8c8d";
+                        ctx.fill();
+
+                        ctx.font = "bold 9px monospace, sans-serif";
+                        ctx.textAlign = "left";
+                        ctx.textBaseline = "middle";
+                        ctx.fillStyle = isLoaded ? "#2ecc71" : "#a4b0be";
+                        ctx.fillText(isLoaded ? "LOADED" : "INACTIVE", margin + 24, dotY);
+
+                        // 3. Column 3: Dedicated Action Capsule Button (on right, safely inset)
+                        const actionBtnW = 80;
+                        const actionBtnH = h - 6;
+                        const actionBtnX = margin + w - actionBtnW - 4;
+                        const actionBtnY = y + 3;
+
+                        let btnBg = isLoaded ? "#c0392b" : "#0984e3";
+                        let btnText = isLoaded ? "🗑️ Unload" : "⚡ Load";
+                        if (isActing) {
+                            btnBg = "#636e72";
+                            btnText = actionText || "...";
+                        }
+
+                        ctx.fillStyle = btnBg;
+                        drawRoundRect(ctx, actionBtnX, actionBtnY, actionBtnW, actionBtnH, 3);
+                        ctx.fill();
+
+                        ctx.font = "bold 10px system-ui, sans-serif";
+                        ctx.textAlign = "center";
+                        ctx.textBaseline = "middle";
+                        ctx.fillStyle = "#ffffff";
+                        ctx.fillText(btnText, actionBtnX + actionBtnW / 2, actionBtnY + actionBtnH / 2);
+
+                        // 4. Column 2: Model Name (fixed start at margin + 86, clipped before action button)
+                        const textStartX = margin + 88;
+                        const maxTextW = actionBtnX - textStartX - 8;
+
+                        ctx.font = "12px system-ui, -apple-system, sans-serif";
+                        ctx.textAlign = "left";
+                        ctx.textBaseline = "middle";
+                        ctx.fillStyle = isLoaded ? "#ffffff" : "#d2d8e2";
+
+                        let displayName = modelName;
+                        if (ctx.measureText(displayName).width > maxTextW) {
+                            while (displayName.length > 5 && ctx.measureText(displayName + "…").width > maxTextW) {
+                                displayName = displayName.slice(0, -1);
+                            }
+                            displayName += "…";
+                        }
+                        ctx.fillText(displayName, textStartX, dotY);
+
+                        ctx.restore();
+                    };
+
+                    node._dynamicUnloadWidgets.push(btn);
+                }
+
+                // If any models are currently loaded, provide clean Unload All button
+                if (resident.length > 0) {
+                    const unloadAllBtn = node.addWidget(
+                        "button",
+                        `🧹 Unload All Models (${resident.length})`,
+                        null,
+                        async function () {
+                            const confirmed = confirm(`Unload ALL ${resident.length} model(s) from Mac MPS memory?`);
+                            if (!confirmed) return;
+
+                            this.name = "⏳ Purging all models...";
+                            node.setDirtyCanvas?.(true, true);
+
+                            try {
+                                const unloadRes = await fetch("/macoffload/unload", {
+                                    method: "POST",
+                                    headers: { "Content-Type": "application/json" },
+                                    body: JSON.stringify({}),
+                                });
+                                if (!unloadRes.ok) {
+                                    const errBody = await unloadRes.json().catch(() => null);
+                                    throw new Error(errBody?.error || `HTTP ${unloadRes.status}`);
+                                }
+                                if (app.extensionManager?.toast?.add) {
+                                    app.extensionManager.toast.add({
+                                        severity: "info",
+                                        summary: "MacOffload",
+                                        detail: "All models unloaded from Mac memory",
+                                        life: 3000,
+                                    });
+                                }
+                            } catch (err) {
+                                alert(`Failed to unload all models:\n${err.message}`);
+                            } finally {
+                                await refreshResidentModels();
+                            }
+                        }
+                    );
+                    unloadAllBtn.draw = function (ctx, n, widget_width, y, H) {
+                        const margin = 15;
+                        const w = n.size[0] - margin * 2;
+                        const h = H || 24;
+
+                        ctx.save();
+                        ctx.fillStyle = "rgba(169, 50, 38, 0.25)";
+                        drawRoundRect(ctx, margin, y, w, h, 4);
+                        ctx.fill();
+                        ctx.strokeStyle = "rgba(231, 76, 60, 0.5)";
+                        ctx.lineWidth = 1;
+                        ctx.stroke();
+
+                        ctx.fillStyle = "#ff7675";
+                        ctx.font = "bold 11px system-ui, sans-serif";
+                        ctx.textAlign = "center";
+                        ctx.textBaseline = "middle";
+                        ctx.fillText(`🧹 Unload All Models (${resident.length})`, margin + w / 2, y + h / 2);
+                        ctx.restore();
+                    };
+                    node._dynamicUnloadWidgets.push(unloadAllBtn);
+                }
+            }
+
+            // Adjust node size to comfortably fit three columns with bottom breathing room
+            const computed = node.computeSize();
+            node.setSize([
+                Math.max(node.size[0] || 0, computed[0] || 0, 440),
+                Math.max(computed[1] || 0, 140) + 16,
+            ]);
+            node.setDirtyCanvas?.(true, true);
+            app.graph?.setDirtyCanvas?.(true, true);
+        } catch (err) {
+            alert(
+                `Failed to query models from Mac server:\n${err.message}\n\nTip: Check macoffload_config.json or verify that te-server is running on your Mac.`
+            );
+        }
+    }
+
+    // Static Refresh Button
+    node.addWidget("button", "🔄 Refresh Server Status", null, () => {
+        refreshResidentModels();
+    });
+
+    // Auto-refresh once on creation
+    setTimeout(() => {
+        refreshResidentModels();
+    }, 100);
+}
+
 app.registerExtension({
     name: "MacOffload.HelpBadge",
     nodeCreated(node) {
         if (!isMacOffloadNode(node)) return;
         installHelpBadge(node);
-        installActionButtons(node);
+        if (isModelManagerNode(node)) {
+            installModelManagerWidgets(node);
+        } else {
+            installActionButtons(node);
+        }
     },
     getNodeMenuItems(node) {
         if (!isMacOffloadNode(node)) return [];
